@@ -6,11 +6,13 @@ LRCLIB나 사용자가 준 가사를 그대로 옮겨 적기만 한다.
 """
 import argparse
 import json
+import random
 import re
 import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,6 +23,7 @@ API = "https://lrclib.net/api"
 USER_AGENT = "fetch-lrc/1.0 (https://github.com/ludens/my-skills)"
 TIME_TAG = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 DURATION_TOLERANCE = 2.0
+NEAR_MISS_TOLERANCE = 5.0
 
 
 def die(code, message):
@@ -28,19 +31,48 @@ def die(code, message):
     sys.exit(code)
 
 
+def nfc(text):
+    """LRCLIB 비교는 문자열 그대로라 macOS의 NFD 한글을 NFC로 맞춘다."""
+    return unicodedata.normalize("NFC", text or "").strip()
+
+
+def title_variants(title):
+    """곡명 조회 변형. 원문이 항상 첫 번째다."""
+    variants = [title]
+    cleaned = re.sub(r"^\s*\d{1,3}\s*[-–.]\s+", "", title).strip()
+    if cleaned and cleaned != title:
+        variants.append(cleaned)
+    return variants
+
+
+def retry_delay(value, default=2.0):
+    """Retry-After(초)를 1~60초로 제한한다."""
+    try:
+        return min(max(float(value), 1.0), 60.0)
+    except (TypeError, ValueError):
+        return default
+
+
 def probe(audio):
     """ffprobe로 태그와 길이를 읽는다. 태그가 없으면 파일명에서 유추한다."""
     try:
         raw = subprocess.run(
-            [FFPROBE, "-v", "quiet", "-print_format", "json", "-show_format", str(audio)],
+            [FFPROBE, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(audio)],
             capture_output=True, text=True, check=True,
         ).stdout
-        fmt = json.loads(raw)["format"]
+        data = json.loads(raw)
+        fmt = data["format"]
     except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError) as exc:
         die(1, f"ffprobe 실패: {audio}: {exc}")
 
-    tags = {key.lower(): value for key, value in (fmt.get("tags") or {}).items()}
-    title, artist = tags.get("title"), tags.get("artist")
+    # stream 태그(m4a의 ©nam 등)도 읽고 format 태그가 우선한다.
+    tags = {}
+    for stream in data.get("streams") or []:
+        for key, value in (stream.get("tags") or {}).items():
+            tags.setdefault(key.lower(), value)
+    for key, value in (fmt.get("tags") or {}).items():
+        tags[key.lower()] = value
+    title, artist = tags.get("title"), tags.get("artist") or tags.get("album_artist")
     if not title or not artist:
         parts = Path(audio).stem.split(" - ", 1)
         if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
@@ -51,13 +83,13 @@ def probe(audio):
     duration = fmt.get("duration")
     if not duration:
         die(1, f"ffprobe 결과에 duration이 없음: {audio}")
-    return {"title": title, "artist": artist, "album": tags.get("album"),
+    return {"title": nfc(title), "artist": nfc(artist), "album": nfc(tags.get("album")) or None,
             "duration": float(duration)}
 
 
 def fetch_json(url, warnings):
     """LRCLIB GET. 404는 정상적인 '없음', 그 외 오류는 1회 재시도 후 포기."""
-    error = None
+    error, delay = None, 2.0
     for attempt in (0, 1):
         try:
             request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -67,12 +99,62 @@ def fetch_json(url, warnings):
             if exc.code == 404:
                 return None
             error = f"HTTP {exc.code}"
+            if exc.code in (429, 503):
+                delay = retry_delay(exc.headers.get("Retry-After") if exc.headers else None)
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             error = str(exc)
         if attempt == 0:
-            time.sleep(2)
+            time.sleep(delay + random.uniform(0, delay * 0.3))
     warnings.append(f"LRCLIB 요청 실패({error})")
     return None
+
+
+def get_record(meta, warnings):
+    """제목 변형마다 앨범 포함/제외로 /api/get을 시도한다. 동기화 가사가 있으면 바로 반환한다."""
+    plain = None
+    for title in title_variants(meta["title"]):
+        params = {"track_name": title, "artist_name": meta["artist"],
+                  "duration": str(round(meta["duration"]))}
+        attempts = [dict(params, album_name=meta["album"])] if meta["album"] else []
+        for attempt in attempts + [params]:
+            record = fetch_json(f"{API}/get?{urllib.parse.urlencode(attempt)}", warnings)
+            if not record:
+                continue
+            if record.get("instrumental"):
+                print(f"LRCLIB가 연주곡(instrumental)으로 표시: {meta['artist']} - {meta['title']}")
+                sys.exit(2)
+            if record.get("syncedLyrics"):
+                return record
+            if record.get("plainLyrics") and plain is None:
+                plain = record
+    return plain
+
+
+def search_queries(meta):
+    """검색 질의를 순서대로 만들고 중복 질의는 건너뛴다."""
+    titles = title_variants(meta["title"])
+    raw = [{"q": f"{meta['artist']} {title}"} for title in titles]
+    raw.append({"track_name": titles[0], "artist_name": meta["artist"]})
+    if len(titles) > 1:
+        raw.append({"track_name": titles[1]})
+    return list({urllib.parse.urlencode(params): params for params in raw}.values())
+
+
+def search_candidates(meta, duration, warnings):
+    """검색 전략을 차례로 시도하며 id로 중복을 제거한다. ±2초 동기화 후보가 나오면 멈춘다."""
+    candidates, seen = [], set()
+    for params in search_queries(meta):
+        hits = fetch_json(f"{API}/search?{urllib.parse.urlencode(params)}", warnings) or []
+        for hit in hits:
+            key = hit.get("id")
+            if key is None or key not in seen:
+                seen.add(key)
+                candidates.append(hit)
+        if any(hit.get("syncedLyrics") and hit.get("duration")
+               and abs(float(hit["duration"]) - duration) <= DURATION_TOLERANCE
+               for hit in candidates):
+            break
+    return candidates
 
 
 def timestamps(line):
@@ -105,14 +187,30 @@ def validate(text, duration):
 
 
 def pick_search_result(hits, duration):
-    """길이가 ±2.0초 안에 드는 첫 결과를 고르고, 동기화 가사를 우선한다."""
+    """±2.0초 안 후보 중 동기화 가사를 우선하고, 그다음 길이 차이가 작은 순으로 고른다."""
     near = [hit for hit in hits or []
-            if hit.get("duration") and abs(float(hit["duration"]) - duration) <= 2.0]
-    for key in ("syncedLyrics", "plainLyrics"):
-        for hit in near:
-            if hit.get(key):
-                return hit
-    return near[0] if near else None
+            if hit.get("duration") and (hit.get("syncedLyrics") or hit.get("plainLyrics"))
+            and abs(float(hit["duration"]) - duration) <= DURATION_TOLERANCE]
+    return min(near, key=lambda hit: (not hit.get("syncedLyrics"),
+                                      abs(float(hit["duration"]) - duration)), default=None)
+
+
+def report_near_miss(hits, duration):
+    """±2초 밖 5초 안 후보를 보여 주고 4로 끝낸다. 해당 후보가 없으면 False를 돌려준다."""
+    misses = sorted((hit for hit in hits or []
+                     if hit.get("duration") and (hit.get("syncedLyrics") or hit.get("plainLyrics"))
+                     and abs(float(hit["duration"]) - duration) <= NEAR_MISS_TOLERANCE),
+                    key=lambda hit: abs(float(hit["duration"]) - duration))
+    if not misses:
+        return False
+    for hit in misses[:3]:
+        gap = abs(float(hit["duration"]) - duration)
+        print(f"  id {hit.get('id')}: {hit.get('artistName')} - {hit.get('trackName')} / "
+              f"앨범: {hit.get('albumName') or '(없음)'} / LRCLIB {float(hit['duration']):.1f}초 vs "
+              f"파일 {duration:.1f}초 (차이 {gap:.1f}초)")
+    sys.stdout.flush()
+    die(4, f"가장 가까운 후보도 {abs(float(misses[0]['duration']) - duration):.1f}초 차이. "
+           f"다른 버전(라이브·편집본·리마스터)일 수 있어 저장하지 않는다.")
 
 
 def main():
@@ -140,24 +238,20 @@ def main():
             die(2, "가사 파일에 타임스탬프가 없음. 타이밍을 지어내지 않으므로 저장하지 않는다.")
         source = "local-file-synced"
     else:
-        params = {"track_name": meta["title"], "artist_name": meta["artist"],
-                  "duration": str(round(duration))}
-        if meta["album"]:
-            params["album_name"] = meta["album"]
-        record = fetch_json(f"{API}/get?{urllib.parse.urlencode(params)}", warnings)
-
-        if record and record.get("instrumental"):
-            print(f"LRCLIB가 연주곡(instrumental)으로 표시: {meta['artist']} - {meta['title']}")
-            sys.exit(2)
+        record = get_record(meta, warnings)
         if record and record.get("syncedLyrics"):
             source, text = "lrclib-synced", record["syncedLyrics"]
 
         if source is None:
-            query = urllib.parse.urlencode({"q": f"{meta['artist']} {meta['title']}"})
             warnings.append("LRCLIB /api/get 결과 없음 → /api/search 대체 사용")
-            record = pick_search_result(fetch_json(f"{API}/search?{query}", warnings), duration)
-            if record and record.get("syncedLyrics"):
-                source, text = "lrclib-synced", record["syncedLyrics"]
+            candidates = search_candidates(meta, duration, warnings)
+            best = pick_search_result(candidates, duration)
+            if best and best.get("syncedLyrics"):
+                record, source, text = best, "lrclib-synced", best["syncedLyrics"]
+            elif best:
+                record = best
+            else:
+                report_near_miss(candidates, duration)
 
         if source is None:
             if record and record.get("plainLyrics"):
