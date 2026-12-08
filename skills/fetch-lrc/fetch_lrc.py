@@ -45,6 +45,17 @@ def title_variants(title):
     return variants
 
 
+def artist_variants(artist):
+    """태그의 'MEOVV (미야오)'처럼 괄호가 붙은 아티스트명에서 검색용 변형을 만든다."""
+    variants = [artist]
+    match = re.match(r"^(.*?)\s*\(([^()]*)\)\s*$", artist)
+    if match:
+        for candidate in (match.group(1).strip(), match.group(2).strip()):
+            if candidate and candidate not in variants:
+                variants.append(candidate)
+    return variants
+
+
 def retry_delay(value, default=2.0):
     """Retry-After(초)를 1~60초로 제한한다."""
     try:
@@ -133,10 +144,10 @@ def get_record(meta, warnings):
 def search_queries(meta):
     """검색 질의를 순서대로 만들고 중복 질의는 건너뛴다."""
     titles = title_variants(meta["title"])
-    raw = [{"q": f"{meta['artist']} {title}"} for title in titles]
-    raw.append({"track_name": titles[0], "artist_name": meta["artist"]})
-    if len(titles) > 1:
-        raw.append({"track_name": titles[1]})
+    artists = artist_variants(meta["artist"])
+    raw = [{"q": f"{artist} {title}"} for title in titles for artist in artists]
+    raw += [{"track_name": titles[0], "artist_name": artist} for artist in artists]
+    raw += [{"track_name": title} for title in titles]
     return list({urllib.parse.urlencode(params): params for params in raw}.values())
 
 
@@ -281,7 +292,7 @@ def main():
         shutil.copyfile(target, backup)
 
     body = text.replace("\r\n", "\n").replace("\r", "\n")
-    target.write_text(body.rstrip("\n") + "\n", encoding="utf-8", newline="\n")
+    target.write_text(body.rstrip("\n") + "\n", encoding="utf-8")
 
     print(f"곡: {meta['artist']} - {meta['title']}")
     print(f"앨범: {meta['album'] or '(없음)'}")
