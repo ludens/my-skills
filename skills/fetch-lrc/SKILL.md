@@ -17,7 +17,7 @@ description: Use when a user wants a synced-lyrics .lrc sidecar for an audio fil
 ## 하는 일
 
 1. `ffprobe`로 제목·아티스트·앨범·재생시간을 읽는다. 태그가 없으면 파일명 `아티스트 - 제목`으로 대체한다. 태그 문자열은 NFC로 정규화한다.
-2. LRCLIB `/api/get`으로 조회한다. 곡명 변형(트랙 번호 접두 제거)과 앨범 유무를 바꿔 가며 시도한다. 실패하면 `/api/search`를 여러 질의로 돌린다.
+2. LRCLIB `/api/get`으로 조회한다. 곡명 변형(트랙 번호 접두 제거)과 아티스트 변형(`artist_variants`: 태그 `MEOVV (미야오)`에서 괄호 밖·괄호 안을 각각), 앨범 유무를 바꿔 가며 시도한다. 실패하면 `/api/search`를 같은 변형 조합 + 곡명 단독 질의로 돌린다.
 3. `syncedLyrics`가 있으면 검증 후 그대로 저장하고 끝낸다. 저장 전에 **LRCLIB 곡 길이와 파일 길이**를 비교한다(±2초).
 4. `syncedLyrics`가 없으면 저장하지 않고 중단한다. 일반 가사(`plainLyrics`)만 있어도 저장하지 않는다. ±2초 밖 5초 안에 후보가 있으면 후보 목록과 오차를 보여 주고 exit 4로 끝낸다.
 5. 사용자가 `--lyrics`로 싱크 가사 파일을 주면 LRCLIB보다 우선한다. 타임스탬프가 없는 파일은 거부한다.
