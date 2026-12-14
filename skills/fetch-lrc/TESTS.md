@@ -111,8 +111,6 @@ IU - Celebrity: 0.73초 total (0.10 user)
 - `예지 (ITZY)` 태그는 카탈로그의 `YEJI`로만 들어간다. `artist_variants`만으로는 못 찾고 iTunes Search(괄호 밖 이름, KR→US)로 라틴 표기를 보강한다.
 - 제목 단독 질의는 다른 아티스트 곡을 ±2초에 잡을 수 있다(예: Shawn Mendes - Air). LRCLIB 폴백에서 아티스트 불일치 후보는 채택하지 않는다.
 
-<<<<<<< HEAD
-
 ## 제목 괄호 변형 + 미보유 일괄 채우기 재검증 (#26 후속)
 
 실행일: 2026-12-14. `title_variants`에 괄호 병기(`띠로리 (DDI RO RI)` → 괄호 밖·괄호 안·제거본)를 넣고, LyricsDB 조회를 곡명 변형까지 돌리도록 고쳤다.
@@ -120,5 +118,3 @@ IU - Celebrity: 0.73초 total (0.10 user)
 - MEOVV (미야오) - 띠로리 (DDI RO RI) (199.0초): `lyricsdb-lrc`, 55줄, exit 0. 첫 줄 `What's the deal?`, 마지막 `You hear that DDI RO RI`.
 - lrc 없던 39곡 일괄 재실행 결과: LyricsDB로 19곡 채움. 남은 20곡 중 3곡은 타 소스 길이가 파일과 달라(±2초 초과) 넣지 않았다: DAILY-DIRECTION - DOWN WITH IT(161.0초 vs 소스 169초·232초), IVE - Odd (GAEUL Solo)(90.1초 vs 162.8초 — 전곡/솔로 버전 차이로 추정). 나머지 17곡은 LyricsDB·LRCLIB 모두 싱크 가사 없음(plain만 있거나 미등록)이라 저장하지 않았다.
 - 교훈: 파일 길이와 싱크 가사 길이가 어긋나면 억지로 붙이지 않는다. 맞는 버전을 받으면 그때 채운다.
-=======
->>>>>>> origin/main
