@@ -38,11 +38,23 @@ def nfc(text):
 
 
 def title_variants(title):
-    """곡명 조회 변형. 원문이 항상 첫 번째다."""
+    """곡명 조회 변형. 원문이 항상 첫 번째다.
+
+    '띠로리 (DDI RO RI)'처럼 괄호 병기가 붙으면 괄호 밖·괄호 안·괄호 제거본을 변형으로 만든다.
+    카탈로그가 'DDI RO RI'만으로 등록된 곡을 찾기 위한 것.
+    """
     variants = [title]
     cleaned = re.sub(r"^\s*\d{1,3}\s*[-–.]\s+", "", title).strip()
-    if cleaned and cleaned != title:
+    if cleaned and cleaned not in variants:
         variants.append(cleaned)
+    match = re.match(r"^(.*?)\s*\(([^()]*)\)\s*$", cleaned)
+    if match:
+        for candidate in (match.group(1).strip(), match.group(2).strip()):
+            if candidate and candidate not in variants:
+                variants.append(candidate)
+        stripped = re.sub(r"\s*\([^()]*\)\s*$", "", cleaned).strip()
+        if stripped and stripped not in variants:
+            variants.append(stripped)
     return variants
 
 
@@ -242,19 +254,20 @@ def get_lyricsdb(meta, duration, warnings):
     if latin and latin not in artists:
         artists.append(latin)
     for artist in artists:
-        params = {"title": meta["title"], "artist": artist, "format": "lrc"}
-        text = fetch_text(f"{LYRICSDB_API}/lyrics/fuzzy?{urllib.parse.urlencode(params)}", warnings)
-        if not text or not TIME_TAG.search(text):
-            continue
-        filtered = filter_original_lrc(text, hangul_chars(meta["artist"] + meta["title"]) > 0
-                                         or hangul_chars(text) > 0)
-        if not filtered or not TIME_TAG.search(filtered):
-            continue
-        bad, last, _ = validate(filtered, duration)
-        if bad is not None:
-            warnings.append("LyricsDB 가사 타임스탬프 검증 실패 — LRCLIB 폴백")
-            return None
-        return filtered, "lyricsdb-lrc"
+        for title in title_variants(meta["title"]):
+            params = {"title": title, "artist": artist, "format": "lrc"}
+            text = fetch_text(f"{LYRICSDB_API}/lyrics/fuzzy?{urllib.parse.urlencode(params)}", warnings)
+            if not text or not TIME_TAG.search(text):
+                continue
+            filtered = filter_original_lrc(text, hangul_chars(meta["artist"] + meta["title"]) > 0
+                                             or hangul_chars(text) > 0)
+            if not filtered or not TIME_TAG.search(filtered):
+                continue
+            bad, last, _ = validate(filtered, duration)
+            if bad is not None:
+                warnings.append("LyricsDB 가사 타임스탬프 검증 실패 — LRCLIB 폴백")
+                return None
+            return filtered, "lyricsdb-lrc"
     return None
 
 
