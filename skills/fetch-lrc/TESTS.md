@@ -89,7 +89,25 @@ IU - Celebrity: 0.73초 total (0.10 user)
 
 ## 검증하지 못한 것
 
-- **줄별 시각 오프셋은 확인하지 않았다.** 길이 비교만 한다는 방침에 따른 것이다. 정확도는 LRCLIB DB 값에 의존한다.
+- **줄별 시각 오프셋은 확인하지 않았다.** 길이 비교만 한다는 방침에 따른 것이다. 정확도는 DB 값에 의존한다.
 - LRCLIB이 plain만 제공하는 실제 곡, 검색 폴백이 다른 버전을 잡는 경우는 실측하지 않았다.
 - Windows/Linux, ffprobe 미설치 환경은 확인하지 않았다.
 - `Retry-After` 경로(429/503)는 실제로 응답을 받아 보지 못했다.
+
+## LyricsDB 1순위 재검증 (#26)
+
+실행일: 2026-12-14. 시스템 Python 3.9.6(`/usr/bin/python3`)으로 실제 라이브러리 곡 4곡을 임시 `--out`으로 실행했다.
+
+| 곡 | 기대 | 실제 | 판정 |
+|----|------|------|------|
+| NCT DREAM - Dream After Dream (207.1초) | 로마자가 아닌 한글 원문 | `lyricsdb-lrc`, 58줄, exit 0, 첫 줄 `I say`, 한글 51줄 | 통과 |
+| 예지 (ITZY) - Air (194.8초) | iTunes `YEJI` 경유 원문 | `lyricsdb-lrc`, 55줄, exit 0, 첫 줄 `Every last breath`, 마지막 `(Takin' my takin' my )` | 통과 |
+| NEXZ (넥스지) - SAUCIN’ (182.4초) | 올바른 곡 가사 | `lyricsdb-lrc`, 88줄, exit 0, 첫 줄 `Yeah, we saucin'` | 통과 |
+| KEYVITUP(키빗업) - KEYVITUP (166.1초) | 올바른 곡 가사 | `lyricsdb-lrc`, 57줄, exit 0, 첫 줄 `I'm a jet setter` | 통과 |
+
+함정과 가드:
+
+- LyricsDB `format=lrc`는 원문·중국어 번역·로마자 줄을 같은 타임스탬프로 섞어 준다. 로마자 줄은 원문보다 늦게 오거나 다음 원문 뒤에 끼어 오므로, 같은 시각 그룹에 한글 원문이 있으면 한글 없는 줄은 로마자로 본다. 타임스탬프가 거꾸로 가는 줄도 버린다.
+- `예지 (ITZY)` 태그는 카탈로그의 `YEJI`로만 들어간다. `artist_variants`만으로는 못 찾고 iTunes Search(괄호 밖 이름, KR→US)로 라틴 표기를 보강한다.
+- 제목 단독 질의는 다른 아티스트 곡을 ±2초에 잡을 수 있다(예: Shawn Mendes - Air). LRCLIB 폴백에서 아티스트 불일치 후보는 채택하지 않는다.
+
