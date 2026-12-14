@@ -5,7 +5,7 @@ description: Use when a user wants a synced-lyrics .lrc sidecar for an audio fil
 
 # fetch-lrc
 
-음원 파일 옆에 같은 이름의 `.lrc` 사이드카를 만든다. 가사는 LRCLIB에서 가져온다.
+음원 파일 옆에 같은 이름의 `.lrc` 사이드카를 만든다. 가사는 LyricsDB(lyricsdb.kollod.dev)에서 먼저 가져오고, 실패하면 LRCLIB로 폴백한다.
 
 싱크 가사(타임스탬프 있는 가사)만 저장한다. 타임스탬프를 새로 만들지 않고, 없는 가사를 지어내지도 않는다.
 
@@ -17,10 +17,11 @@ description: Use when a user wants a synced-lyrics .lrc sidecar for an audio fil
 ## 하는 일
 
 1. `ffprobe`로 제목·아티스트·앨범·재생시간을 읽는다. 태그가 없으면 파일명 `아티스트 - 제목`으로 대체한다. 태그 문자열은 NFC로 정규화한다.
-2. LRCLIB `/api/get`으로 조회한다. 곡명 변형(트랙 번호 접두 제거)과 아티스트 변형(`artist_variants`: 태그 `MEOVV (미야오)`에서 괄호 밖·괄호 안을 각각), 앨범 유무를 바꿔 가며 시도한다. 실패하면 `/api/search`를 같은 변형 조합 + 곡명 단독 질의로 돌린다.
-3. `syncedLyrics`가 있으면 검증 후 그대로 저장하고 끝낸다. 저장 전에 **LRCLIB 곡 길이와 파일 길이**를 비교한다(±2초).
-4. `syncedLyrics`가 없으면 저장하지 않고 중단한다. 일반 가사(`plainLyrics`)만 있어도 저장하지 않는다. ±2초 밖 5초 안에 후보가 있으면 후보 목록과 오차를 보여 주고 exit 4로 끝낸다.
-5. 사용자가 `--lyrics`로 싱크 가사 파일을 주면 LRCLIB보다 우선한다. 타임스탬프가 없는 파일은 거부한다.
+2. LyricsDB `/api/lyrics/fuzzy?format=lrc`로 조회한다. 아티스트 변형(`artist_variants`: 태그 `MEOVV (미야오)`에서 괄호 밖·괄호 안을 각각)과 iTunes Search로 찾은 라틴 표기 아티스트(예: `예지 (ITZY)` → `YEJI`)를 순서대로 시도한다. 응답은 원문·번역·로마자 줄을 같은 타임스탬프로 섞어 주므로, 원문만 필터링한다(중국어 번역 줄, 크레딧 줄, 로마자 음절 줄 제거; 같은 시각에 한글 원문이 있으면 한글 없는 줄은 로마자로 보고 버린다). 타임스탬프가 거꾸로 가는 늦은 로마자 줄도 버린다.
+3. LyricsDB 결과가 없거나 검증에 실패하면 LRCLIB로 폴백한다. `/api/get`을 곡명 변형과 앨범 유무로 시도하고, 실패하면 `/api/search`를 같은 변형 조합 + 곡명 단독 질의로 돌린다. 단, 아티스트가 태그와 일치하지 않는 후보(제목만 맞는 다른 곡)는 채택하지 않는다.
+4. `syncedLyrics`가 있으면 검증 후 그대로 저장하고 끝낸다. 저장 전에 **LRCLIB 곡 길이와 파일 길이**를 비교한다(±2초). LyricsDB는 곡 길이를 주지 않으므로 단조성·마지막 타임스탬프 검사로 검증한다.
+5. `syncedLyrics`가 없으면 저장하지 않고 중단한다. 일반 가사(`plainLyrics`)만 있어도 저장하지 않는다. ±2초 밖 5초 안에 후보가 있으면 후보 목록과 오차를 보여 주고 exit 4로 끝낸다.
+6. 사용자가 `--lyrics`로 싱크 가사 파일을 주면 자동 조회보다 우선한다. 타임스탬프가 없는 파일은 거부한다.
 
 ## 입출력
 
@@ -79,12 +80,13 @@ python3 fetch_lrc.py <음원경로> [--lyrics <싱크가사파일>] [--out <출�
 - 기존 `.lrc`가 있었다면 `.lrc.bak`에 원본이 남아 있다
 - 리포트에 가사 출처와 줄 수가 찍혔다
 
-싱크 가사가 없어 중단한 경우는 성공이 아니다. 사용자에게 "LRCLIB에 싱크 가사 없음"을 알리고, 준비한 `.lrc`가 있으면 `--lyrics`로 넘기라고 안내한다.
+싱크 가사가 없어 중단한 경우는 성공이 아니다. 사용자에게 "싱크 가사 없음"을 알리고, 준비한 `.lrc`가 있으면 `--lyrics`로 넘기라고 안내한다.
 
 ## 전제와 한계
 
 - `ffprobe`가 필요하다(PATH 또는 `/opt/homebrew/bin/ffprobe`). 외부 Python 패키지는 쓰지 않는다.
-- LRCLIB은 사용자 기여 DB다. 인기곡은 대체로 있지만 니치곡·라이브·편집본은 없다. 없으면 실패한다.
+- LyricsDB 공개 API(`lyricsdb.kollod.dev`)와 LRCLIB 공개 API만 쓴다. 외부 Python 패키지는 쓰지 않는다.
+- LyricsDB는 AMLL TTML DB·QQ Music·NetEase·LRCLIB 등 다중 소스 best-of를 반환하지만, 어떤 소스에서 왔든 원문 필터링과 검증은 이쪽에서 한다. LRCLIB는 사용자 기여 DB다. 인기곡은 대체로 있지만 니치곡·라이브·편집본은 없을 수 있다. 없으면 실패한다.
 - LRCLIB 재생시간과 로컬 파일 재생시간이 다르면(라이브/편집본/리마스터) 길이 비교에서 걸러 저장하지 않는다. 걸러지지 않은 2초 이내 차이는 그대로 허용한다.
 - LRCLIB 응답 언어는 DB에 등록된 원문 언어를 따른다. 번역 가사는 제공하지 않는다.
 

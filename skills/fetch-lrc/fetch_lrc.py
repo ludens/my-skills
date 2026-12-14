@@ -20,6 +20,7 @@ from pathlib import Path
 
 FFPROBE = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
 API = "https://lrclib.net/api"
+LYRICSDB_API = "https://lyricsdb.kollod.dev/api"
 USER_AGENT = "fetch-lrc/1.0 (https://github.com/ludens/my-skills)"
 TIME_TAG = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 DURATION_TOLERANCE = 2.0
@@ -120,6 +121,143 @@ def fetch_json(url, warnings):
     return None
 
 
+def fetch_text(url, warnings):
+    """LyricsDB의 format=lrc 텍스트 GET. 실패 시 None."""
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        warnings.append(f"LyricsDB 요청 실패({exc})")
+        return None
+
+
+def hangul_chars(text):
+    return sum(1 for ch in text if "가" <= ch <= "힣")
+
+
+def filter_original_lrc(text, want_hangul):
+    """LyricsDB format=lrc는 원문·번역·로마자 줄을 같은 타임스탬프로 섞어 준다. 원문만 남긴다.
+
+    같은 타임스탬프 그룹 안에서 판정한다. 한글 줄이 있는 그룹은 한글 줄만 남기고,
+    없는 그룹은 중국어 번역 줄만 제외한다 — 그래서 영어 후렴/인트로가 통째로 사라지지 않는다.
+    크레딧 줄(词：/曲：)은 항상 제외한다. 그룹 순서와 그룹 안 순서는 원문을 그대로 유지한다.
+    """
+    parsed = []
+    for line in text.splitlines():
+        line = line.rstrip()
+        match = TIME_TAG.match(line)
+        if not match:
+            continue
+        body = line[match.end():].strip()
+        if not body or body.startswith(("词", "曲")) or re.match(r"^(作词|作曲|词|曲)\s*[:：]", body):
+            continue
+        parsed.append((timestamps(line)[0], line, body))
+
+    def is_translation(body):
+        return any("一" <= ch <= "鿿" for ch in body) and not hangul_chars(body)
+
+    def romanized_like(body):
+        """한국어 로마자 음절 분리 줄('ddo bu reo ...', 'zal bwa u rin ...')을 제외한다.
+
+        영어 원문 줄('Yeah, we saucin'')은 살린다. 로마자 줄은 소문자 음절 조각이
+        많고, 영어 단어로 보이는 토큰이 거의 없는 쪽으로 쏠린다.
+        """
+        if hangul_chars(body) or is_translation(body):
+            return False
+        words = [w for w in re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", body)]
+        if len(words) < 4:
+            return False
+        small = [w for w in words if w.islower() and len(w) <= 4]
+        return len(small) >= len(words) * 2 // 3 and len(small) >= 3
+
+    def junk_like(body):
+        """한글 1~2글자 음절 조각('dwae', 'ge')과 로마자 분리 줄을 제외한다."""
+        if hangul_chars(body) or is_translation(body):
+            return False
+        if romanized_like(body):
+            return True
+        stripped = body.replace(".", "").replace(",", "").strip()
+        return bool(stripped) and len(stripped) <= 4 and stripped.islower() and stripped.isalpha()
+
+    # LyricsDB 원문은 로마자 줄을 원문 줄보다 늦게, 때로는 다음 원문 뒤에 끼워 보낸다.
+    # 그룹으로 묶어 고르면 늦은 로마자 줄이 다음 그룹 뒤에 떨어져 단조성이 깨진다.
+    # 대신 줄 단위로 보면서, 이미 본 타임스탬프보다 거꾸로 가는 줄은 버린다.
+    # (원문·번역 줄은 단조하므로 이 규칙은 로마자/늦은 줄만 건너뛴다.)
+    # 같은 시각 그룹에 한글 원문이 같이 있으면 한글 없는 줄은 로마자로 보고 버린다.
+    times_with_hangul = {ts for ts, _, body in parsed if hangul_chars(body)}
+    out, last_ts = [], -1
+    for ts, line, body in parsed:
+        if ts < last_ts:
+            continue
+        last_ts = ts
+        if junk_like(body):
+            continue
+        if is_translation(body):
+            continue
+        if ts in times_with_hangul and not hangul_chars(body):
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def itunes_artist(meta, warnings):
+    """iTunes Search로 곡을 찾아 라틴 표기 아티스트명을 반환. '예지 (ITZY)' → YEJI 같은 경우.
+
+    LyricsDB 카탈로그가 라틴 표기 아티스트로만 등록된 곡을 찾기 위한 것. 실패 시 None.
+    KR 카탈로그는 국내 곡이 비는 경우가 있어(US로도 재시도) 양쪽을 보고,
+    괄호 병기 아티스트는 괄호 밖 이름으로만 질의한다(예: "예지 (ITZY)" → "예지 Air").
+    """
+    base = re.sub(r"\s*\(.*?\)\s*$", "", meta["artist"]).strip()
+    terms = [f"{meta['artist']} {meta['title']}"]
+    if base != meta["artist"]:
+        terms.append(f"{base} {meta['title']}")
+    want = re.sub(r"[^0-9a-z가-힣]+", "", meta["title"].lower())
+    for country in ("KR", "US"):
+        for term in terms:
+            url = ("https://itunes.apple.com/search?"
+                   + urllib.parse.urlencode({"term": term, "entity": "song", "limit": 5, "country": country}))
+            try:
+                request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    data = json.load(response)
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+                warnings.append(f"iTunes 조회 실패({exc})")
+                return None
+            for item in data.get("results") or []:
+                got = re.sub(r"[^0-9a-z가-힣]+", "", (item.get("trackName") or "").lower())
+                if got == want and item.get("artistName"):
+                    return item["artistName"]
+    return None
+
+
+def get_lyricsdb(meta, duration, warnings):
+    """LyricsDB fuzzy. 원문 필터링 후 검증 통과 시 (text, source_str) 반환, 아니면 None.
+
+    태그 아티스트가 '예지 (ITZY)'처럼 한글+영문 병기인 곡은 카탈로그에서 라틴 표기
+    개인명으로만 들어가는 경우가 있어 artist_variants와 iTunes 아티스트명을 순서대로 시도한다.
+    """
+    artists = artist_variants(meta["artist"])
+    latin = itunes_artist(meta, warnings)
+    if latin and latin not in artists:
+        artists.append(latin)
+    for artist in artists:
+        params = {"title": meta["title"], "artist": artist, "format": "lrc"}
+        text = fetch_text(f"{LYRICSDB_API}/lyrics/fuzzy?{urllib.parse.urlencode(params)}", warnings)
+        if not text or not TIME_TAG.search(text):
+            continue
+        filtered = filter_original_lrc(text, hangul_chars(meta["artist"] + meta["title"]) > 0
+                                         or hangul_chars(text) > 0)
+        if not filtered or not TIME_TAG.search(filtered):
+            continue
+        bad, last, _ = validate(filtered, duration)
+        if bad is not None:
+            warnings.append("LyricsDB 가사 타임스탬프 검증 실패 — LRCLIB 폴백")
+            return None
+        return filtered, "lyricsdb-lrc"
+    return None
+
+
 def get_record(meta, warnings):
     """제목 변형마다 앨범 포함/제외로 /api/get을 시도한다. 동기화 가사가 있으면 바로 반환한다."""
     plain = None
@@ -197,20 +335,44 @@ def validate(text, duration):
     return None, last, counted
 
 
-def pick_search_result(hits, duration):
-    """±2.0초 안 후보 중 동기화 가사를 우선하고, 그다음 길이 차이가 작은 순으로 고른다."""
+def artist_match(hit_artist, meta):
+    """후보 아티스트가 태그 변형 중 하나와 (NFC, 괄호 제거) 일치하는지."""
+    if not hit_artist:
+        return False
+
+    def norm(s):
+        s = nfc(s).lower()
+        s = re.sub(r"\(.*?\)", "", s)
+        return re.sub(r"[^0-9a-z가-힣]+", "", s)
+
+    target = {norm(v) for v in artist_variants(meta["artist"])}
+    return norm(hit_artist) in target and norm(hit_artist) != ""
+
+
+def pick_search_result(hits, duration, meta=None):
+    """±2.0초 안 후보 중 동기화 가사를 우선하고, 그다음 길이 차이가 작은 순으로 고른다.
+
+    meta가 있으면 제목 단독 질의로 온 다른 아티스트 곡(예: Shawn Mendes - Air)을
+    아티스트 불일치로 제외한다.
+    """
     near = [hit for hit in hits or []
             if hit.get("duration") and (hit.get("syncedLyrics") or hit.get("plainLyrics"))
-            and abs(float(hit["duration"]) - duration) <= DURATION_TOLERANCE]
+            and abs(float(hit["duration"]) - duration) <= DURATION_TOLERANCE
+            and (meta is None or artist_match(hit.get("artistName"), meta))]
     return min(near, key=lambda hit: (not hit.get("syncedLyrics"),
                                       abs(float(hit["duration"]) - duration)), default=None)
 
 
-def report_near_miss(hits, duration):
-    """±2초 밖 5초 안 후보를 보여 주고 4로 끝낸다. 해당 후보가 없으면 False를 돌려준다."""
+def report_near_miss(hits, duration, meta=None):
+    """±2초 밖 5초 안 후보를 보여 주고 4로 끝낸다. 해당 후보가 없으면 False를 돌려준다.
+
+    meta가 있으면 아티스트가 일치하는 후보만 보고한다(제목 단독 질의 오염 방지는 pick 쪽),
+    그렇지 않으면 다른 아티스트 후보만으로 거짓 보고를 하지 않도록 제외한다.
+    """
     misses = sorted((hit for hit in hits or []
                      if hit.get("duration") and (hit.get("syncedLyrics") or hit.get("plainLyrics"))
-                     and abs(float(hit["duration"]) - duration) <= NEAR_MISS_TOLERANCE),
+                     and abs(float(hit["duration"]) - duration) <= NEAR_MISS_TOLERANCE
+                     and (meta is None or artist_match(hit.get("artistName"), meta))),
                     key=lambda hit: abs(float(hit["duration"]) - duration))
     if not misses:
         return False
@@ -249,28 +411,32 @@ def main():
             die(2, "가사 파일에 타임스탬프가 없음. 타이밍을 지어내지 않으므로 저장하지 않는다.")
         source = "local-file-synced"
     else:
-        record = get_record(meta, warnings)
-        if record and record.get("syncedLyrics"):
-            source, text = "lrclib-synced", record["syncedLyrics"]
+        hit = get_lyricsdb(meta, duration, warnings)
+        if hit:
+            text, source = hit
+        else:
+            record = get_record(meta, warnings)
+            if record and record.get("syncedLyrics"):
+                source, text = "lrclib-synced", record["syncedLyrics"]
 
-        if source is None:
-            warnings.append("LRCLIB /api/get 결과 없음 → /api/search 대체 사용")
-            candidates = search_candidates(meta, duration, warnings)
-            best = pick_search_result(candidates, duration)
-            if best and best.get("syncedLyrics"):
-                record, source, text = best, "lrclib-synced", best["syncedLyrics"]
-            elif best:
-                record = best
-            else:
-                report_near_miss(candidates, duration)
+            if source is None:
+                warnings.append("LRCLIB /api/get 결과 없음 → /api/search 대체 사용")
+                candidates = search_candidates(meta, duration, warnings)
+                best = pick_search_result(candidates, duration, meta)
+                if best and best.get("syncedLyrics"):
+                    record, source, text = best, "lrclib-synced", best["syncedLyrics"]
+                elif best:
+                    record = best
+                else:
+                    report_near_miss(candidates, duration, meta)
 
-        if source is None:
-            if record and record.get("plainLyrics"):
-                print("LRCLIB에 일반 가사만 있고 싱크 가사가 없습니다. 저장하지 않습니다.")
-            else:
-                print("가사를 찾지 못했습니다.")
-            print("타이밍을 지어내지 않는다. 준비한 싱크 가사(.lrc)가 있으면 --lyrics로 넘겨 주세요.")
-            sys.exit(2)
+            if source is None:
+                if record and record.get("plainLyrics"):
+                    print("LRCLIB에 일반 가사만 있고 싱크 가사가 없습니다. 저장하지 않습니다.")
+                else:
+                    print("가사를 찾지 못했습니다.")
+                print("타이밍을 지어내지 않는다. 준비한 싱크 가사(.lrc)가 있으면 --lyrics로 넘겨 주세요.")
+                sys.exit(2)
 
     bad, _, line_count = validate(text, duration)
     if bad is not None:
